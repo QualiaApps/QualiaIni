@@ -1,10 +1,10 @@
 # QualiaIni
 
-[![Github Releases](https://icon.anvilcraft.dev/github/downloads/QiuShui1012/QualiaIni)][Github Releases]
+[![Github Releases](https://icon.anvilcraft.dev/github/downloads/QualiaApps/QualiaIni)][Github Releases]
 [![License](https://cdn.jsdelivr.net/npm/@gugle/devins-badges-plus/assets/cozy/license/mit_vector.svg)][License]
 
-[License]: https://github.com/QiuShui1012/QualiaIni/blob/master/LICENSE
-[Github Releases]: https://github.com/QiuShui1012/QualiaIni/releases
+[License]: https://github.com/QualiaApps/QualiaIni/blob/master/LICENSE
+[Github Releases]: https://github.com/QualiaApps/QualiaIni/releases
 
 面向 Qualia 系列项目的 INI 解析库：解析后得到类型化的文档模型，序列化时保持原文一致，文本形式按需构建并缓存。
 
@@ -102,10 +102,8 @@ ini.writeTo(path);                      // 写入文件，自动创建父目录
 
 ## 发布
 
-发布到 Maven Central 由手动触发的 `Publish to Maven Central` 工作流完成，入口在 Actions 页面。
+在 `master` 分支手动运行 `Publish to Maven Central`。`version` 留空时读取 `lib.version`。默认启用 `dry_run`，工作流会构建、运行测试并签名，再从 Ubuntu 密钥服务器读取 QualiaApps 公钥，核对主包、源码包、文档包、POM 与 Gradle 模块元数据的签名。预演不上传文件，也不需要 Central 用户令牌。
 
-可填参数：`version` 留空则取 `gradle.properties` 的 `lib.version`；`publishing_type` 取 `automatic` 时上传后自动发布，取 `user_managed` 时只上传，需到 Portal 手动点发布；`dry_run` 只构建与校验；`create_release` 发布成功后创建 GitHub Release。
+`MAVEN_CENTRAL_SIGNING_KEY` 必须是带 `PGP PRIVATE KEY BLOCK` 标记的 ASCII 装甲私钥或其 Base64 编码，`MAVEN_CENTRAL_SIGNING_PASSWORD` 是对应口令。可通过组织或仓库的 Actions Secrets 提供。更换签名身份时需要先公开新公钥，再更新工作流中固定的指纹并重新预演。
 
-需要的仓库密钥为 `MAVEN_CENTRAL_USERNAME`、`MAVEN_CENTRAL_PASSWORD`（central.sonatype.com 生成的用户令牌，旧的 OSSRH 令牌会返回 401）、`MAVEN_CENTRAL_SIGNING_KEY`、`MAVEN_CENTRAL_SIGNING_PASSWORD`。签名密钥用 ASCII 装甲私钥，其 Base64 编码同样可用；两者的行尾差异与转义换行由构建脚本统一处理。
-
-工作流先用 `maven-publish` 把产物上传到 OSSRH Staging API，再调用 `POST /manual/upload/defaultRepository/com.qiushui1012.lib` 把部署转入 Portal，缺少后一步时产物只会停留在 Staging API 一侧。上传前会查询 Central 上是否已存在同名版本，存在则直接失败，因为 Central 不允许覆盖已发布版本。签名单独作为一步执行，签名失败与上传失败会在不同的步骤上报出。
+正式发布前，在 Central Portal 核实已验证的命名空间。仓库变量 `MAVEN_CENTRAL_NAMESPACE` 默认取 `com.qiushui1012`。`MAVEN_CENTRAL_USERNAME` 与 `MAVEN_CENTRAL_PASSWORD` 须为 Central Portal 生成的用户令牌。关闭 `dry_run` 后，工作流仅在 Maven Central 返回版本不存在时继续，先上传到 OSSRH Staging API，再由同一执行器将部署转入 Portal。`publishing_type` 为 `user_managed` 时需到 Portal 手动发布，为 `automatic` 时由 Portal 自动发布。仅自动发布可选 `create_release` 创建 GitHub Release。

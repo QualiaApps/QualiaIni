@@ -87,21 +87,30 @@ def resolvedSigningKey = null
 
 if (rawSigningKey != null) {
     resolvedSigningKey = rawSigningKey.replace("\\n", "\n").replace("\r\n", "\n").trim()
-    if (!resolvedSigningKey.contains("BEGIN PGP")) {
+    if (!resolvedSigningKey.startsWith("-----BEGIN PGP ")) {
         try {
-            def decoded = new String(resolvedSigningKey.decodeBase64(), "UTF-8").trim()
-            if (decoded.contains("BEGIN PGP")) {
-                resolvedSigningKey = decoded
-            }
-        } catch (Exception ignored) {
+            byte[] bytes = Base64.decoder.decode(resolvedSigningKey.replaceAll(/\s+/, ""))
+            resolvedSigningKey = new String(bytes, "UTF-8").replace("\r\n", "\n").trim()
+        } catch (IllegalArgumentException e) {
+            throw new GradleException("MAVEN_CENTRAL_SIGNING_KEY 必须为 ASCII 装甲私钥或其 Base64 编码", e)
         }
     }
-    if (!resolvedSigningKey.contains("BEGIN PGP")) {
-        throw new GradleException(
-            "MAVEN_CENTRAL_SIGNING_KEY 既不是 ASCII 装甲私钥，也不是它的 Base64 编码，请检查密钥内容"
-        )
+    if (resolvedSigningKey.startsWith("-----BEGIN PGP PUBLIC KEY BLOCK-----")) {
+        throw new GradleException("MAVEN_CENTRAL_SIGNING_KEY 收到了公钥，请使用 gpg --armor --export-secret-keys 导出的签名私钥")
     }
-    resolvedSigningKey = resolvedSigningKey + "\n"
+    if (!resolvedSigningKey.startsWith("-----BEGIN PGP PRIVATE KEY BLOCK-----\n") ||
+        !resolvedSigningKey.endsWith("\n-----END PGP PRIVATE KEY BLOCK-----")) {
+        throw new GradleException("MAVEN_CENTRAL_SIGNING_KEY 缺少完整的 PGP PRIVATE KEY BLOCK")
+    }
+    resolvedSigningKey += "\n"
+}
+
+tasks.withType(PublishToMavenRepository).configureEach {
+    doFirst {
+        if (resolvedSigningKey == null) {
+            throw new GradleException("发布到 Maven Central 必须配置签名私钥")
+        }
+    }
 }
 
 signing {

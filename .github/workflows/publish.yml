@@ -8,140 +8,138 @@ on:
         type: string
         required: false
       publishing_type:
-        description: automatic 上传后自动发布，user_managed 只上传等待在 Portal 手动点击发布
+        description: automatic 上传后自动发布，user_managed 只上传等待在 Portal 手动发布
         type: choice
         options:
           - automatic
           - user_managed
         default: automatic
       dry_run:
-        description: 只构建与校验，不上传
+        description: 仅构建、签名并使用公开密钥验签，不上传
         type: boolean
-        default: false
+        default: true
       create_release:
-        description: 发布成功后创建 GitHub Release 并附加产物
+        description: 自动发布成功后创建 GitHub Release 并附加产物
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: qualia-ini-central
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Build and Publish
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      VERSION_INPUT: ${{ inputs.version }}
-      PUBLISHING_TYPE: ${{ inputs.publishing_type }}
-      MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-      MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-      MAVEN_CENTRAL_SIGNING_KEY: ${{ secrets.MAVEN_CENTRAL_SIGNING_KEY }}
-      MAVEN_CENTRAL_SIGNING_PASSWORD: ${{ secrets.MAVEN_CENTRAL_SIGNING_PASSWORD }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Validate Gradle Wrapper
-        uses: gradle/actions/wrapper-validation@v4
-
-      - name: Setup JDK
-        uses: actions/setup-java@v6
+      - uses: actions/setup-java@v6
         with:
           distribution: zulu
           java-version: '21'
+      - uses: gradle/actions/setup-gradle@v6
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Resolve version and coordinates
+      - name: 确认发布坐标
         id: meta
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          NAMESPACE: ${{ vars.MAVEN_CENTRAL_NAMESPACE || 'com.qiushui1012' }}
         run: |
-          VERSION="${VERSION_INPUT}"
-          if [ -z "${VERSION}" ]; then
-            VERSION="$(grep '^lib.version=' gradle.properties | cut -d= -f2)"
-          fi
+          set -euo pipefail
+          VERSION="${VERSION_INPUT:-$(grep '^lib.version=' gradle.properties | cut -d= -f2)}"
           GROUP="$(grep '^lib.group=' gradle.properties | cut -d= -f2)"
           ARTIFACT="$(grep '^lib.artifact=' gradle.properties | cut -d= -f2)"
-          case "${VERSION}" in
-            "") echo "版本号为空" >&2; exit 1 ;;
-            *SNAPSHOT*) echo "快照版本不发布到 Central" >&2; exit 1 ;;
+          if [[ ! $VERSION =~ ^[0-9]+(\.[0-9]+)+([.+-][A-Za-z0-9]+)*$ || ${VERSION^^} == *SNAPSHOT* ]]; then
+            echo '版本号无效或为快照版本' >&2
+            exit 1
+          fi
+          if [[ "$GROUP." != "$NAMESPACE."* ]]; then
+            echo 'Maven Central 命名空间与项目 group 不一致' >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "GROUP_ID=$GROUP" >> "$GITHUB_ENV"
+          echo "ARTIFACT=$ARTIFACT" >> "$GITHUB_ENV"
+          echo "NAMESPACE=$NAMESPACE" >> "$GITHUB_ENV"
+
+      - name: 检查是否已发布
+        if: ${{ !inputs.dry_run }}
+        run: |
+          URL="https://repo.maven.apache.org/maven2/${GROUP_ID//.//}/$ARTIFACT/$VERSION/$ARTIFACT-$VERSION.pom"
+          CODE="$(curl --silent --show-error --retry 3 --max-time 30 --output /dev/null --write-out '%{http_code}' "$URL")"
+          case "$CODE" in
+            404) ;;
+            200) echo 'Maven Central 已存在此版本，禁止覆盖' >&2; exit 1 ;;
+            *) echo "查询 Maven Central 失败：HTTP $CODE" >&2; exit 1 ;;
           esac
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "group=${GROUP}" >> "$GITHUB_OUTPUT"
-          echo "artifact=${ARTIFACT}" >> "$GITHUB_OUTPUT"
 
-      - name: Refuse to republish an existing version
-        if: ${{ !inputs.dry_run }}
+      - name: 构建并运行测试
+        run: ./gradlew build --no-daemon --stacktrace "-Plib.version=$VERSION"
+
+      - name: 签名主包、源码、文档和发布元数据
         env:
-          GROUP: ${{ steps.meta.outputs.group }}
-          ARTIFACT: ${{ steps.meta.outputs.artifact }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          MAVEN_CENTRAL_SIGNING_KEY: ${{ secrets.MAVEN_CENTRAL_SIGNING_KEY }}
+          MAVEN_CENTRAL_SIGNING_PASSWORD: ${{ secrets.MAVEN_CENTRAL_SIGNING_PASSWORD }}
         run: |
-          GROUP_PATH="$(printf '%s' "${GROUP}" | tr '.' '/')"
-          URL="https://repo1.maven.org/maven2/${GROUP_PATH}/${ARTIFACT}/${VERSION}/${ARTIFACT}-${VERSION}.pom"
-          CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' "${URL}")"
-          if [ "${CODE}" = "200" ]; then
-            echo "${GROUP}:${ARTIFACT}:${VERSION} 已存在于 Maven Central，Central 不允许覆盖" >&2
-            exit 1
-          fi
+          : "${MAVEN_CENTRAL_SIGNING_KEY:?缺少签名私钥}" "${MAVEN_CENTRAL_SIGNING_PASSWORD:?缺少签名密码}"
+          ./gradlew signMavenJavaPublication --no-daemon --no-build-cache "-Plib.version=$VERSION"
 
-      - name: Require publishing secrets
-        run: |
-          MISSING=""
-          for NAME in MAVEN_CENTRAL_USERNAME MAVEN_CENTRAL_PASSWORD MAVEN_CENTRAL_SIGNING_KEY MAVEN_CENTRAL_SIGNING_PASSWORD; do
-            if [ -z "${!NAME}" ]; then
-              MISSING="${MISSING} ${NAME}"
-            fi
-          done
-          if [ -n "${MISSING}" ]; then
-            echo "缺少仓库密钥:${MISSING}" >&2
-            exit 1
-          fi
-
-      - name: Build and test
-        run: ./gradlew build --no-daemon --stacktrace "-Plib.version=${{ steps.meta.outputs.version }}"
-
-      - name: Check publication contents
+      - name: 用公开发布的 QualiaApps 公钥逐项验签
         env:
-          ARTIFACT: ${{ steps.meta.outputs.artifact }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          FINGERPRINT: 5711894DC3A177A1638E3C4727143F8B64738039
         run: |
-          ls -l build/libs
-          for CLASSIFIER in "" "-sources" "-javadoc"; do
-            FILE="build/libs/${ARTIFACT}-${VERSION}${CLASSIFIER}.jar"
-            if [ ! -f "${FILE}" ]; then
-              echo "缺少产物 ${FILE}" >&2
-              exit 1
-            fi
+          set -euo pipefail
+          export GNUPGHOME="$(mktemp -d)"
+          curl -fsS --retry 3 --max-time 30 "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x$FINGERPRINT" | gpg --batch --import
+          for FILE in "build/libs/$ARTIFACT-$VERSION"{,-sources,-javadoc}.jar build/publications/mavenJava/{pom-default.xml,module.json}; do
+            test -s "$FILE"
+            gpg --batch --status-fd 1 --verify "$FILE.asc" "$FILE" | grep -F "[GNUPG:] VALIDSIG $FINGERPRINT "
           done
 
-      - name: Sign artifacts
+      - name: 上传至 Central 暂存仓库
         if: ${{ !inputs.dry_run }}
-        run: ./gradlew signMavenJavaPublication --no-daemon --stacktrace "-Plib.version=${{ steps.meta.outputs.version }}"
-
-      - name: Publish to Central staging
-        if: ${{ !inputs.dry_run }}
-        run: ./gradlew publish --no-daemon --stacktrace "-Plib.version=${{ steps.meta.outputs.version }}"
-
-      - name: Transfer deployment to the Portal
-        if: ${{ !inputs.dry_run }}
+        env:
+          MAVEN_CENTRAL_SIGNING_KEY: ${{ secrets.MAVEN_CENTRAL_SIGNING_KEY }}
+          MAVEN_CENTRAL_SIGNING_PASSWORD: ${{ secrets.MAVEN_CENTRAL_SIGNING_PASSWORD }}
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
         run: |
-          TOKEN="$(printf '%s:%s' "${MAVEN_CENTRAL_USERNAME}" "${MAVEN_CENTRAL_PASSWORD}" | base64 -w0)"
-          curl --fail --show-error --silent \
-            --request POST \
-            --max-time 600 \
-            --header "Authorization: Bearer ${TOKEN}" \
-            "https://ossrh-staging-api.central.sonatype.com/manual/upload/defaultRepository/com.qiushui1012.lib?publishing_type=${PUBLISHING_TYPE}"
+          : "${MAVEN_CENTRAL_USERNAME:?缺少 Central 用户名}" "${MAVEN_CENTRAL_PASSWORD:?缺少 Central 密码}"
+          ./gradlew publishMavenJavaPublicationToCentralRepository --no-daemon "-Plib.version=$VERSION"
 
-      - name: Create GitHub release
-        if: ${{ !inputs.dry_run && inputs.create_release }}
+      - name: 将部署转入 Central Portal
+        if: ${{ !inputs.dry_run }}
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          PUBLISHING_TYPE: ${{ inputs.publishing_type }}
+        run: |
+          set -euo pipefail
+          TOKEN="$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" | curl --fail --show-error --silent --request POST --max-time 600 --header @- "https://ossrh-staging-api.central.sonatype.com/manual/upload/defaultRepository/$NAMESPACE?publishing_type=$PUBLISHING_TYPE"
+
+      - name: 确认 Maven Central 主包已可下载
+        if: ${{ !inputs.dry_run && inputs.create_release && inputs.publishing_type == 'automatic' }}
+        run: |
+          URL="https://repo.maven.apache.org/maven2/${GROUP_ID//.//}/$ARTIFACT/$VERSION/$ARTIFACT-$VERSION.jar"
+          curl -fsS --retry 15 --retry-delay 30 --retry-all-errors --retry-max-time 600 --max-time 30 "$URL" -o "$RUNNER_TEMP/central.jar"
+          cmp "build/libs/$ARTIFACT-$VERSION.jar" "$RUNNER_TEMP/central.jar"
+
+      - name: 创建 GitHub Release
+        if: ${{ !inputs.dry_run && inputs.create_release && inputs.publishing_type == 'automatic' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.meta.outputs.version }}
           name: v${{ steps.meta.outputs.version }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: build/libs/*.jar
